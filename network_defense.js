@@ -72,6 +72,10 @@ const adj = buildAdj(topo.nodes, edgeMap);
 const rng = new RNG(SEED + 1);
 const terms = topo.lnodes.term;
 const EDGE_SPEED = { min: 0.42, max: 1.08 };
+const WIN_WAVE = 10;
+const RULE_UPDATE_RANKS = ['senior', 'mid', 'junior'];
+let ruleUpdateRankIdx = 0;
+
 const game = {
   mode: 'harden',
   elapsed: 0,
@@ -80,12 +84,17 @@ const game = {
   credits: 50,
   wave: 1,
   gameOver: false,
+  victory: false,
   waveRemaining: 5,
   waveCooldown: 0,
   nextAttack: 0.7,
   rule: 'balanced',
   nextScan: 4,
   seniorAlive: true,
+  waveSpawned: 0,
+  waveStartKills: 0,
+  waveServerHpStart: 120,
+  waveActions: {},
 };
 
 const enemyPackets = [];
@@ -516,6 +525,40 @@ const agentRules = {
 let nextRuleReload = 3;
 let rulesLoadedAt = null;
 
+async function triggerRuleUpdate() {
+  const rank = RULE_UPDATE_RANKS[ruleUpdateRankIdx % RULE_UPDATE_RANKS.length];
+  ruleUpdateRankIdx++;
+
+  const snap = {
+    ...scanNetwork(),
+    wave: game.wave,
+    credits: Math.floor(game.credits),
+    rule: game.rule,
+    serverHp: Math.round(topo.server.hp),
+  };
+
+  const statusEl = document.getElementById('rules-status');
+  if (statusEl) statusEl.textContent = `rules: asking ollama for ${rank}…`;
+
+  try {
+    const res = await fetch('/api/update-rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rank, snapshot: snap, currentRules: agentRules[rank] }),
+      signal: AbortSignal.timeout(22000),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error);
+    if (statusEl) statusEl.textContent = `rules: ollama rewrote ${rank} (${data.ruleCount} rules)`;
+    setMessage(`Ollama updated ${rank} agent rules (wave ${game.wave}).`);
+    logEvent(`Ollama rewrote ${rank} rules (${data.ruleCount} rules)`, 'ollama');
+    await loadAgentRules();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `rules: update failed — ${err.message}`;
+    logEvent(`Ollama update failed: ${err.message}`, 'info');
+  }
+}
+
 async function loadAgentRules() {
   let anyLoaded = false;
   for (const rank of ['senior', 'mid', 'junior']) {
@@ -717,7 +760,11 @@ function execAction(agent, action, snap) {
 function runAgentRules(agent, snap) {
   for (const rule of agentRules[agent.rank] ?? []) {
     if (rule.when && !evalCondition(rule.when, snap)) continue;
-    if (execAction(agent, rule.action, snap)) return;
+    if (execAction(agent, rule.action, snap)) {
+      logEvent(`${agent.rank} › ${rule.id ?? rule.action}`, 'agent');
+      game.waveActions[agent.rank] = (game.waveActions[agent.rank] || 0) + 1;
+      return;
+    }
   }
   // 全ルール失敗 → 現在地が感染していれば自力で修復してから再試行
   const cur = agent.currentNode;
@@ -737,6 +784,7 @@ function assignAgent(agent) {
 
 function spawnEnemy() {
   if (game.gameOver || game.waveRemaining <= 0) return;
+  game.waveSpawned++;
   const target = enemyFrontierTarget();
   const infected = topo.nodes.filter(node => node.infection > 0.18);
   const adjacentInfected = infected.filter(node => (adj.get(node.id) || []).includes(target));
@@ -852,8 +900,11 @@ function applyAttack(node, damage, now) {
   node.targetedUntil = now + 0.8;
   triggerFlash(attackPool, node);
   if (node.isServer && node.hp <= 0) {
-    game.gameOver = true;
+    showEndOverlay(false);
+    logEvent('SERVER DOWN — game over', 'combat');
     setMessage('SERVER DOWN. Defense model halted.', true);
+  } else if (node.isServer) {
+    logEvent(`Enemy hit server  HP: ${Math.max(0, Math.round(node.hp))}/${node.maxHp}`, 'combat');
   }
 }
 
@@ -1092,13 +1143,38 @@ function updateWave(dt) {
   game.waveCooldown -= dt;
   if (game.waveCooldown > 0) return;
 
+  // ── ウェーブ完了サマリー ──
+  const waveKills = game.kills - game.waveStartKills;
+  const wavePct   = game.waveSpawned > 0 ? Math.round(waveKills / game.waveSpawned * 100) : 0;
+  const hpDrop    = Math.round(game.waveServerHpStart - topo.server.hp);
+  const actStr    = Object.entries(game.waveActions).map(([r, n]) => `${r}×${n}`).join('  ') || '—';
+  logEvent(`── Wave ${game.wave} complete ──`, 'wave');
+  logEvent(`  blocked ${waveKills}/${game.waveSpawned} (${wavePct}%)  HP −${hpDrop}`, 'summary');
+  logEvent(`  actions: ${actStr}`, 'summary');
+
   game.wave++;
+
+  // ── 勝利判定 ──
+  if (game.wave > WIN_WAVE && !game.victory) {
+    showEndOverlay(true);
+    logEvent(`🏆 VICTORY — all ${WIN_WAVE} waves cleared!`, 'wave');
+    return;
+  }
+
+  // ── stats リセット ──
+  game.waveSpawned       = 0;
+  game.waveStartKills    = game.kills;
+  game.waveServerHpStart = Math.round(topo.server.hp);
+  game.waveActions       = {};
+
   game.waveRemaining = 5 + game.wave * 2;
-  game.nextAttack = 0.45;
-  game.waveCooldown = 2.5;
-  game.score += 75 + game.wave * 10;
-  game.credits = Math.min(999, game.credits + 25 + game.wave * 5);
+  game.nextAttack    = 0.45;
+  game.waveCooldown  = 2.5;
+  game.score         += 75 + game.wave * 10;
+  game.credits        = Math.min(999, game.credits + 25 + game.wave * 5);
   setMessage(`Wave ${game.wave} incoming. Agents are repositioning firewalls.`);
+  logEvent(`Wave ${game.wave} start — ${game.waveRemaining} enemies incoming`, 'wave');
+  triggerRuleUpdate();
 }
 
 function scanNetwork() {
@@ -1108,11 +1184,28 @@ function scanNetwork() {
   return { infected, critical, avgInfection, firewalls: firewalls.size, enemies: enemyPackets.length };
 }
 
-function callLLM(snapshot) {
+function fallbackRule(snapshot) {
   if (snapshot.critical > 5 || snapshot.avgInfection > 0.45) return 'containment';
   if (snapshot.enemies > 3 || game.wave >= 4) return 'firewall-first';
   if (snapshot.infected < 2 && topo.server.hp > 90) return 'patrol';
   return 'balanced';
+}
+
+async function callLLM(snapshot) {
+  try {
+    const res = await fetch('/api/strategy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(snapshot),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) throw new Error(`strategy ${res.status}`);
+    const data = await res.json();
+    if (data.rule) return data.rule;
+  } catch (_) {
+    // Ollama 未応答時はフォールバック
+  }
+  return fallbackRule(snapshot);
 }
 
 function updateSeniorStrategy(dt) {
@@ -1123,17 +1216,55 @@ function updateSeniorStrategy(dt) {
   game.nextScan -= dt;
   if (game.nextScan > 0) return;
 
-  const snapshot = scanNetwork();
-  const nextRule = callLLM(snapshot);
   game.nextScan = 6;
-  if (nextRule !== game.rule) {
-    game.rule = nextRule;
-    document.getElementById('rules').textContent = `rules: ${nextRule}`;
-    setMessage(`Senior alert: rules.txt -> ${nextRule}`);
-  }
+  const snapshot = scanNetwork();
+  callLLM(snapshot).then(nextRule => {
+    if (nextRule !== game.rule) {
+      game.rule = nextRule;
+      document.getElementById('rules').textContent = `rules: ${nextRule}`;
+      setMessage(`Senior alert: rules.txt -> ${nextRule}`);
+    }
+  });
 }
 
 const AGENT_COSTS = { senior: 300, mid: 160, junior: 80 };
+
+function logEvent(text, type = 'info') {
+  const el = document.getElementById('log-entries');
+  if (!el) return;
+  const div = document.createElement('div');
+  div.className = `le le-${type}`;
+  div.textContent = `[${String(Math.floor(game.elapsed)).padStart(4)}s] ${text}`;
+  el.appendChild(div);
+  while (el.children.length > 400) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+
+function showEndOverlay(isVictory) {
+  game.gameOver = true;
+  game.victory  = isVictory;
+  const overlay = document.getElementById('end-overlay');
+  const title   = document.getElementById('end-title');
+  const stats   = document.getElementById('end-stats');
+  if (!overlay) return;
+  title.textContent = isVictory ? 'MISSION COMPLETE' : 'SERVER DOWN';
+  title.className   = isVictory ? 'victory' : 'defeat';
+  const elapsed = Math.floor(game.elapsed);
+  const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
+  const ss = String(elapsed % 60).padStart(2, '0');
+  stats.innerHTML = [
+    ['Wave',      game.wave],
+    ['Score',     game.score],
+    ['Time',      `${mm}:${ss}`],
+    ['Kills',     game.kills],
+    ['Server HP', Math.max(0, Math.round(topo.server.hp))],
+    ['Agents',    agents.length],
+    ['Firewalls', firewalls.size],
+  ].map(([lbl, val]) =>
+    `<div class="end-row"><span class="lbl">${lbl}</span><span class="val">${val}</span></div>`
+  ).join('');
+  overlay.classList.add('show');
+}
 
 function buyAgent(rank) {
   const cost = AGENT_COSTS[rank];
@@ -1144,6 +1275,7 @@ function buyAgent(rank) {
   game.credits -= cost;
   agents.push(createAgent(rank, agents.length));
   setMessage(`${rank.toUpperCase()} agent deployed.`);
+  logEvent(`Player: bought ${rank} agent (−${cost}cr)`, 'player');
 }
 
 function reportTelemetry() {
@@ -1218,12 +1350,14 @@ function interactNode(node) {
     node.hardenUntil = now + 8;
     node.hp = Math.min(node.maxHp, node.hp + 18);
     setMessage(`Hardened ${node.isServer ? 'SERVER' : node.layer.toUpperCase()} node ${node.id}. (-20cr)`);
+    logEvent(`Player: harden node ${node.id} [${node.isServer ? 'server' : node.layer}] (−20cr)`, 'player');
   } else {
     if (game.credits < 40) { setMessage('Need 40cr to reboot a node.', true); return; }
     game.credits -= 40;
     node.rebootUntil = now + 4.5;
     node.infection = Math.max(0, node.infection - 0.55);
     setMessage(`Forced reboot on node ${node.id}. (-40cr)`);
+    logEvent(`Player: reboot node ${node.id} [${node.isServer ? 'server' : node.layer}] (−40cr)`, 'player');
   }
 }
 
@@ -1232,6 +1366,7 @@ document.getElementById('reboot').addEventListener('click', () => setMode('reboo
 document.getElementById('buy-junior').addEventListener('click', () => buyAgent('junior'));
 document.getElementById('buy-mid').addEventListener('click', () => buyAgent('mid'));
 document.getElementById('buy-senior').addEventListener('click', () => buyAgent('senior'));
+document.getElementById('end-restart').addEventListener('click', () => location.reload());
 
 window.addEventListener('pointerdown', event => {
   pointer.x = (event.clientX / innerWidth) * 2 - 1;

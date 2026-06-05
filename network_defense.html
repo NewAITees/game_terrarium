@@ -29,6 +29,58 @@
   #message { min-height: 34px; color: #86a4b4; }
   #message.alert { color: #ff9f86; }
   #hint { color: #587589; font-size: 11px; }
+
+  /* ── Log panel ─────────────────────────────────────── */
+  #log-panel {
+    position: fixed; top: 16px; right: 16px; width: 300px;
+    height: calc(100vh - 32px);
+    display: flex; flex-direction: column;
+    padding: 12px; border: 1px solid #1a3050; border-radius: 8px;
+    background: rgba(5,11,22,0.84); backdrop-filter: blur(8px);
+    font: 11px/1.55 "SF Mono", Menlo, monospace;
+  }
+  #log-panel h2 {
+    font-size: 10px; text-transform: uppercase; letter-spacing: .1em;
+    color: #3a5a6a; margin: 0 0 8px; flex-shrink: 0;
+  }
+  #log-entries { flex: 1; overflow-y: auto; }
+  .le { padding: 1px 0; word-break: break-all; }
+  .le-wave    { color: #5ac8f0; font-weight: bold; margin-top: 6px; border-top: 1px solid #142030; padding-top: 4px; }
+  .le-summary { color: #90b8c8; }
+  .le-agent   { color: #5ddd8a; }
+  .le-combat  { color: #e07858; }
+  .le-ollama  { color: #c080f0; }
+  .le-player  { color: #f0d060; }
+  .le-info    { color: #3a5a6a; }
+
+  /* ── End overlay ───────────────────────────────────── */
+  #end-overlay {
+    position: fixed; inset: 0; display: none;
+    align-items: center; justify-content: center;
+    background: rgba(4,8,18,0.9); z-index: 200;
+  }
+  #end-overlay.show { display: flex; }
+  #end-box {
+    background: rgba(8,16,32,0.97); border: 1px solid #2a4a6a;
+    border-radius: 12px; padding: 28px 36px; width: 400px;
+    font: 12px/1.7 "SF Mono", Menlo, monospace; color: #9bb4c2;
+  }
+  #end-title {
+    font-size: 20px; letter-spacing: .12em;
+    margin: 0 0 16px; text-align: center;
+  }
+  #end-title.victory { color: #ffd060; }
+  #end-title.defeat  { color: #e05c5c; }
+  #end-stats { margin-bottom: 20px; }
+  .end-row { display: flex; justify-content: space-between; padding: 2px 0; border-bottom: 1px solid #0d1e2e; }
+  .end-row .lbl { color: #4a6a7a; }
+  .end-row .val { color: #c8d8e8; }
+  #end-restart {
+    width: 100%; padding: 10px; background: #0d2038;
+    border: 1px solid #2a4a6a; color: #9cc9df;
+    border-radius: 6px; cursor: pointer; font: inherit; font-size: 13px;
+  }
+  #end-restart:hover { background: #183550; }
   </style>
   <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.162/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.162/examples/jsm/"}}</script>
 </head>
@@ -57,7 +109,19 @@
   <div id="rules">rules: balanced response</div>
   <div id="rules-status" style="color:#3a5570;font-size:10px;margin-top:4px">rules: loading...</div>
 </div>
-<div id="label">TOWER DEFENSE MODEL</div>
+<div id="log-panel">
+  <h2>EVENT LOG</h2>
+  <div id="log-entries"></div>
+</div>
+
+<div id="end-overlay">
+  <div id="end-box">
+    <div id="end-title"></div>
+    <div id="end-stats"></div>
+    <button id="end-restart">Restart</button>
+  </div>
+</div>
+
 <script src="./telemetry-client.js"></script>
 <script type="module" src="./network_defense.js"></script>
 </body>
